@@ -42,7 +42,7 @@
     if (!sessionReady || !state) return;
     try {
       localStorage.setItem(sessionKey,JSON.stringify({
-        song:state.song,arrangement:state.arrangementId,entry:playlist.current,
+        song:state.song,edition:songs.get(state.song)?.edition || '',arrangement:state.arrangementId,entry:playlist.current,
         queue:playlist.active?null:libraryQueue.map(song=>song.id),libraryMode,
         tab:byId('filter').value,query:byId('query').value,focused
       }));
@@ -71,10 +71,18 @@
   }
   function validEntry(item) {
     const song=songs.get(item.songId);
-    return song && (song.defaultPlan ? Boolean(planOf(item)) : item.planId===null);
+    return song && song.available!==false && (item.edition || '')===(song.edition || '') &&
+      (song.defaultPlan ? Boolean(planOf(item)) : item.planId===null);
   }
-  function listRows() {
-    return playlist.items.filter(validEntry).map(item=>{
+  function listRows(includeUnavailable=false) {
+    return (includeUnavailable?playlist.items:playlist.playable).map(item=>{
+      if (!validEntry(item)) {
+        const current=songs.get(item.songId);
+        const title=item.songTitle || current?.title || '曲目 '+item.songId;
+        const label=item.planName || (item.planId?'旧版编排':'单曲');
+        return {id:item.id,song:{title,search:title.toLocaleLowerCase()},
+          detail:label+' · 此版本不可用',unavailable:true};
+      }
       const song=songs.get(item.songId), plan=planOf(item);
       const infinite=plan?plan.loopFrom!=null || plan.steps.some(step=>step.repeat===0):song.singleLoops;
       const detail=(plan?(plan.name || '默认编排'):'单曲')+' · '+(infinite?'∞ 无限循环':'播放至结束');
@@ -86,9 +94,10 @@
     catch(e) {byId('listNotice').textContent='播放列表保存失败。'+e.message;return false;}
   }
   function addToPlaylist(song,planId) {
-    if (!editList(()=>playlist.add(song.id,planId))) return;
-    if (browsingList()) listChanged();
     const plan=Arrangements.plans(song).find(p=>p.id===planId);
+    if (!editList(()=>playlist.add(song.id,planId,{edition:song.edition || '',songTitle:song.title,
+        planName:plan?.name || (plan?'默认编排':'单曲')}))) return;
+    if (browsingList()) listChanged();
     byId('listNotice').textContent='已加入「'+song.title+'」'+(plan?' · '+(plan.name || '默认编排'):'');
   }
   function listActions() {
@@ -97,12 +106,13 @@
     byId('playlistActions').hidden=!inList;
     if (inList) {
       const index=playlist.items.findIndex(item=>item.id===focused);
-      byId('startList').disabled=index<0;
+      byId('startList').disabled=index<0 || !validEntry(playlist.items[index]);
       byId('removeEntry').disabled=index<0;
       byId('moveUp').disabled=index<=0;
       byId('moveDown').disabled=index<0 || index===playlist.items.length-1;
       byId('listMode').value=playlist.mode;
     } else if (song) {
+      byId('addEntry').disabled=song.available===false;
       const select=byId('addPlan'), plans=Arrangements.plans(song);
       const keep=select.dataset.song===String(song.id)?select.value:null;
       select.hidden=!song.defaultPlan;
@@ -117,17 +127,17 @@
     const phrase = byId('query').value.trim().toLocaleLowerCase();
     const category = byId('filter').value;
     const inList=browsingList();
-    visible = inList?listRows().filter(row=>(row.song.search+' '+row.detail.toLocaleLowerCase()).includes(phrase)):
+    visible = inList?listRows(true).filter(row=>(row.song.search+' '+row.detail.toLocaleLowerCase()).includes(phrase)):
       catalog.filter(s=>s.bank===category && s.search.includes(phrase)).map(song=>({id:song.id,song,detail:song.origin}));
     const currentId=inList?playlist.current:state?.song;
     if (!visible.some(s=>s.id===focused))
       focused = visible.some(s=>s.id===currentId) ? currentId : (visible[0]?.id ?? null);
     const frag = document.createDocumentFragment();
     entries = new Map();
-    for (const {id,song,detail} of visible) {
+    for (const {id,song,detail,unavailable} of visible) {
       const row = el('div','song'), copy = el('div','copy');
       row.id = 'song-'+id; row.dataset.id = String(id); row.setAttribute('role','option');
-      row.title = song.title+' · '+detail+'\n单击浏览，双击播放';
+      row.title = song.title+' · '+detail+(unavailable?'':'\n单击浏览，双击播放');
       copy.append(el('strong','',song.title),el('small','',detail));
       const mark = el('span','mark'); mark.setAttribute('aria-hidden','true');
       mark.append(el('i'),el('i'),el('i')); row.append(copy,mark);
@@ -188,7 +198,7 @@
     if (!validEntry(item)) return;
     const playMode=playlist.mode==='repeatOne'?'repeatOne':'ordered';
     const previous=playlist.current;
-    const hasNextSong=playlist.mode!=='ordered' || item.id!==playlist.items.at(-1)?.id;
+    const hasNextSong=playlist.mode!=='ordered' || item.id!==playlist.playable.at(-1)?.id;
     return command('select',{id:item.songId,arrangement:plan,play:true,playMode,hasNextSong},null,()=>{
       navigation.moved(delta);
       playlist.start(item.id,fresh);ended=null;paintCurrent();
@@ -206,8 +216,9 @@
         playlist.leave();libraryQueue=catalog.filter(s=>s.bank===songs.get(song).bank);paintCurrent();
       }
     });
-  },()=>{
-    editList(()=>playlist.keep(validEntry));
+  },song=>{
+    editList(()=>playlist.keep(item=>item.songId!==song.id || (item.edition || '')!==(song.edition || '') || validEntry(item)));
+    playlist.refreshPlayable();
     delete byId('addPlan').dataset.song;
     listChanged();
   },addToPlaylist);
@@ -220,7 +231,7 @@
   }
   function neighbors() {
     return playlist.active
-      ? navigation.neighbors(playlist.items,playlist.current,playlist.mode,delta=>playlist.next(delta))
+      ? navigation.neighbors(playlist.playable,playlist.current,playlist.mode,delta=>playlist.next(delta))
       : navigation.neighbors(libraryQueue,state.song,libraryMode,libraryNeighbor);
   }
   function syncNavigation(refreshLabels=false) {
@@ -631,8 +642,9 @@
   async function restoreSelection(saved) {
     let initial=await api('state');
     const song=songs.get(saved?.song) ?? songs.get(initial.song);
-    const entry=playlist.items.find(item=>item.id===saved?.entry && item.songId===song.id);
-    const plan=entry?planOf(entry):Arrangements.saved(song,saved?.song===song.id?saved.arrangement:undefined);
+    const entry=playlist.playable.find(item=>item.id===saved?.entry && item.songId===song.id);
+    const same=saved?.song===song.id && (saved.edition || '')===(song.edition || '');
+    const plan=entry?planOf(entry):Arrangements.saved(song,same?saved.arrangement:undefined);
     if (entry) playlist.start(entry.id,true);
     if (Object.hasOwn(modeLabels,saved?.libraryMode)) libraryMode=saved.libraryMode;
     const queue=Array.isArray(saved?.queue)?[...new Set(saved.queue)].map(id=>songs.get(id)).filter(s=>s?.bank===song.bank):[];
@@ -666,7 +678,15 @@
       settings.disabled=false;
       settings.onclick=async()=>{
         settings.disabled=true;
-        try {await window.prepareAudioLibrary(api,true);await poll();}
+        try {
+          if (await window.prepareAudioLibrary(api,true)) {
+            const updated=await api('library');
+            if (updated.some(s=>s.edition!==songs.get(s.id)?.edition || s.available!==songs.get(s.id)?.available)) {
+              location.reload();return;
+            }
+          }
+          await poll();
+        }
         catch(e) {report(String(e));}
         finally {settings.disabled=false;settings.focus();}
       };
@@ -678,7 +698,8 @@
         .join(' ').toLocaleLowerCase();
       songs=new Map(catalog.map(s=>[s.id,s]));
       window.setupMobile?.(api,catalog,playlist,listRows,()=>{listChanged();syncNavigation(true);});
-      editList(()=>playlist.keep(validEntry));
+      playlist.filter=validEntry;
+      playlist.refreshPlayable();
       await restoreSelection(selection);
       const saved=savedCategories();
       if (saved!==null) await command('effectCategories',{categories:saved});

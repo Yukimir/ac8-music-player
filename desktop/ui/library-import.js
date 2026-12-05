@@ -12,7 +12,7 @@ window.prepareAudioLibrary=async function(api,settings=false) {
   native.checked=Boolean(state.native);
   cancel.hidden=!settings;
   start.textContent=settings?'保存':'进入播放器';
-  message.textContent='';
+  message.textContent=state.warning || state.message || '';
   dialog.showModal();
   return new Promise(resolve=>{
     function options() {
@@ -22,12 +22,22 @@ window.prepareAudioLibrary=async function(api,settings=false) {
       info.textContent=extract.checked
         ? '提取到播放器旁的 audio 文件夹。基础音频约 '+(state.bytes/1024**3).toFixed(1)+' GiB，原生 7.1.4 另需约 '+(state.nativeBytes/1024**3).toFixed(1)+' GiB。'
         : '优先播放已提取的素材，缺少的音频在播放时从游戏读取。';
+      if (state.gameVersion && path.value===state.game)
+        info.textContent=state.gameVersion.replace(/^steam-/,'Steam 构建 ')+' · '+info.textContent;
       bar.hidden=!running;bar.max=state.total || 1;bar.value=state.done || 0;
     }
     function close(saved) {dialog.close();resolve(saved);}
     function fail(e) {state={...state,phase:'error'};message.textContent=String(e);options();}
     async function follow() {
-      if (state.phase==='ready') {close(true);return;}
+      if (state.phase==='ready') {
+        if (!state.warning) {close(true);return;}
+        options();
+        message.textContent=state.warning;
+        start.textContent='进入播放器';
+        get('importForm').onsubmit=e=>{e.preventDefault();close(true);};
+        path.disabled=browse.disabled=direct.disabled=extract.disabled=native.disabled=true;
+        return;
+      }
       message.textContent=state.message || '';
       options();
       if (state.phase==='running') setTimeout(async()=>{

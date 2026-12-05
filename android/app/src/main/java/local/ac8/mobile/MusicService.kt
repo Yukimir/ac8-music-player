@@ -42,7 +42,14 @@ class MusicService:Service(){
             applicationInfo.loadIcon(packageManager).apply {setBounds(0,0,bitmap.width,bitmap.height);draw(Canvas(bitmap))}
         }
     }
-    private val attrs=AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build()
+    private val attrs=mediaAttrs
+    private val devices=object:AudioDeviceCallback(){
+        override fun onAudioDevicesAdded(added:Array<out AudioDeviceInfo>){commands.offer(Intent("route"))}
+        override fun onAudioDevicesRemoved(removed:Array<out AudioDeviceInfo>){commands.offer(Intent("route"))}
+    }
+    private val routeChanged=AudioRouting.OnRoutingChangedListener { commands.offer(Intent("route")) }
+    private val mainHandler=Handler(Looper.getMainLooper())
+    private var stopSpatialWatch:(()->Unit)?=null
     private val noisy=object:BroadcastReceiver(){override fun onReceive(c:Context,i:Intent){commands.offer(Intent("pause"))}}
     override fun onCreate(){
         super.onCreate();manager=getSystemService(AudioManager::class.java)
@@ -62,6 +69,16 @@ class MusicService:Service(){
             })
         }
         registerReceiver(noisy,IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY))
+        manager.registerAudioDeviceCallback(devices,mainHandler)
+        if(Build.VERSION.SDK_INT>=33){
+            val spatializer=manager.spatializer
+            val watch=object:Spatializer.OnSpatializerStateChangedListener{
+                override fun onSpatializerEnabledChanged(s:Spatializer,enabled:Boolean){commands.offer(Intent("route"))}
+                override fun onSpatializerAvailableChanged(s:Spatializer,available:Boolean){commands.offer(Intent("route"))}
+            }
+            spatializer.addOnSpatializerStateChangedListener(mainExecutor,watch)
+            stopSpatialWatch={spatializer.removeOnSpatializerStateChangedListener(watch)}
+        }
         Thread(::audioWorker,"AC8 audio").start()
     }
     private fun notifyTrack(title:String,playing:Boolean,origin:String="",previous:Boolean=false,next:Boolean=false){
@@ -104,22 +121,43 @@ class MusicService:Service(){
             val lib=app.library
             val py=Python.getInstance().getModule("mobile_player").callAttr("Player",lib.root.path)
             player=py
-            fun trackFor(encoding:Int):AudioTrack {
-                val size=AudioTrack.getMinBufferSize(48000,AudioFormat.CHANNEL_OUT_STEREO,encoding)
-                require(size>0){"不支持此音频格式"}
-                val frameBytes=if(encoding==AudioFormat.ENCODING_PCM_FLOAT)8 else 4
-                val candidate=AudioTrack.Builder().setAudioAttributes(attrs).setAudioFormat(AudioFormat.Builder()
-                    .setSampleRate(48000).setChannelMask(AudioFormat.CHANNEL_OUT_STEREO).setEncoding(encoding).build())
-                    .setTransferMode(AudioTrack.MODE_STREAM).setBufferSizeInBytes(maxOf(4096*frameBytes,size*2)).build()
-                if(candidate.state!=AudioTrack.STATE_INITIALIZED){candidate.release();error("音频输出初始化失败")}
-                return candidate
+            val prefs=getSharedPreferences("pcm-output",MODE_PRIVATE)
+            var caps=queryOutput(manager)
+            fun open(options:List<PcmSpec>):Pair<PcmSpec,AudioTrack>{
+                for(spec in options){
+                    try{return spec to spec.open()}catch(_:IllegalArgumentException){}catch(_:UnsupportedOperationException){}catch(_:IllegalStateException){}
+                }
+                error("系统未能打开可用的 PCM 输出")
             }
-            val track=try{trackFor(AudioFormat.ENCODING_PCM_FLOAT)}catch(_:RuntimeException){trackFor(AudioFormat.ENCODING_PCM_16BIT)}
+            fun candidates()=caps.candidates(prefs.getString("layout","自动") ?: "自动",prefs.getString("precision","自动") ?: "自动")
+            var choices=candidates()
+            var (spec,track)=open(choices)
             output=track
-            val floating=track.audioFormat==AudioFormat.ENCODING_PCM_FLOAT
-            val audioBuffer=ByteBuffer.allocateDirect(2048*(if(floating)8 else 4)).order(ByteOrder.LITTLE_ENDIAN)
+            track.addOnRoutingChangedListener(routeChanged,mainHandler)
+            py.callAttr("set_output",spec.bed.wave)
+            val audioBuffer=ByteBuffer.allocateDirect(2048*8*4).order(ByteOrder.LITTLE_ENDIAN)
             val meter=audioBuffer.asFloatBuffer()
             var playing=false;var lastPoll=0L;var lastTitle="";var current=0L
+            var nativeName:String?=null
+            var nativeRevision=-1
+            fun refreshOutput(force:Boolean=false){
+                // routedDevice is authoritative while a track plays; before playback use the media policy.
+                caps=queryOutput(manager,track.routedDevice)
+                val next=candidates()
+                if(force || next!=choices){
+                    val (chosen,replacement)=if(!force && next.first()==spec)spec to track else open(next)
+                    if(replacement!==track){
+                        val prior=track
+                        prior.removeOnRoutingChangedListener(routeChanged)
+                        track=replacement;output=replacement;spec=chosen
+                        prior.release()
+                        py.callAttr("set_output",chosen.bed.wave)
+                        track.addOnRoutingChangedListener(routeChanged,mainHandler)
+                        if(playing)track.play()
+                    }
+                    choices=next
+                }
+            }
             val queue=PlaybackQueue()
             var fromPlaylist=false
             var currentPlan="default"
@@ -141,6 +179,7 @@ class MusicService:Service(){
                 if(track.playState==AudioTrack.PLAYSTATE_PLAYING)track.pause()
                 track.flush()
                 py.callAttr("select",sid,plan)
+                applied=null
                 parts=JSONArray(py.callAttr("sections").toString())
                 SandAudio.reset()
                 current=sid;currentPlan=plan
@@ -156,6 +195,7 @@ class MusicService:Service(){
                 val cmd=if(playing)commands.poll() else commands.take()
                 if(!alive.get() || cmd?.action=="stop")break
                 try{
+                    if(cmd?.action=="route" || cmd?.action=="pcm")refreshOutput()
                     val mode=lib.mode.value
                     if(queue.mode!=mode){
                         queue.mode=mode;py.callAttr("repeat_one",mode==PlayMode.RepeatOne)
@@ -177,12 +217,17 @@ class MusicService:Service(){
                             }
                             "previous"->next(-1)
                             "next"->next(1)
-                            "mode"->Unit
+                            "mode","route","pcm","ambient"->Unit
                             else->py.callAttr("action",op,cmd.getStringExtra("value") ?: "")
                         }
                     }
                     val options=app.cockpit.state.value
                     val revision=lib.revision.value
+                    val ambience=prefs.getString("ambient","").orEmpty()
+                    if(ambience!=nativeName || revision!=nativeRevision){
+                        py.callAttr("set_ambient",ambience)
+                        nativeName=ambience;nativeRevision=revision
+                    }
                     if(options!==applied || revision!=appliedRevision){
                         val installed=lib.hasEffects()
                         py.callAttr("configure_effects",installed && options.random,installed && options.engine,
@@ -196,7 +241,10 @@ class MusicService:Service(){
                         if(active && !playing && manager.requestAudioFocus(focus)!=AudioManager.AUDIOFOCUS_REQUEST_GRANTED){
                             py.callAttr("action","pause","");state=JSONObject(py.callAttr("state").toString());active=false
                         }
-                        if(active && track.playState!=AudioTrack.PLAYSTATE_PLAYING)track.play()
+                        if(active && track.playState!=AudioTrack.PLAYSTATE_PLAYING){
+                            track.play()
+                            commands.offer(Intent("route"))
+                        }
                         if(!active && playing){track.pause();track.flush();manager.abandonAudioFocusRequest(focus)}
                         if(active && !wake.isHeld)wake.acquire()
                         if(!active && wake.isHeld)wake.release()
@@ -204,6 +252,8 @@ class MusicService:Service(){
                         val previous=queue.canMove(ids,-1);val following=queue.canMove(ids,1)
                         state.put("entry",queue.current).put("playlist",fromPlaylist).put("parts",parts).put("editionName",editionName)
                             .put("previous",previous).put("next",following)
+                            .put("outputDevice",caps.device).put("outputCaps",caps.reported).put("outputSpatial",caps.virtual)
+                            .put("outputPcm",spec.bed.label+" · "+spec.precision+" · 48 kHz"+if(spec.spatial)" · 系统空间化" else "")
                         if(title.isNotEmpty() && (active!=playing || title!=lastTitle || cmd?.action=="select" ||
                                 previous!=lastPrevious || following!=lastNext || queue.current!=lastEntry)){
                             notifyTrack(title,active,editionName,previous,following)
@@ -212,13 +262,20 @@ class MusicService:Service(){
                         playing=active;lastTitle=title;now.value=Playing(state);lastPoll=SystemClock.elapsedRealtime()
                     }
                     if(playing){
-                        val block=py.callAttr("render",2048,floating).toJava(ByteArray::class.java)
+                        val blockSpec=spec
+                        val block=py.callAttr("render_pcm",2048,spec.precision).toJava(ByteArray::class.java)
+                        check(block.size==2048*spec.frameBytes){"混音声道数与 PCM 输出不匹配"}
                         audioBuffer.clear();audioBuffer.put(block);audioBuffer.flip()
                         while(audioBuffer.hasRemaining()){
-                            check(track.write(audioBuffer,audioBuffer.remaining(),AudioTrack.WRITE_BLOCKING)>0){"音频输出中断"}
+                            val count=track.write(audioBuffer,audioBuffer.remaining(),AudioTrack.WRITE_BLOCKING)
+                            if(count==AudioTrack.ERROR_DEAD_OBJECT){refreshOutput(true);break}
+                            check(count>0){"音频输出中断"}
                         }
                         // The spectrum can use compact PCM16 while the speakers receive the float mix.
-                        if(floating){
+                        if(spec!=blockSpec)continue
+                        if(spec.bed!=SpeakerBed.Stereo || (spec.encoding!=AudioFormat.ENCODING_PCM_16BIT && !spec.floating))
+                            SandAudio.push(py.callAttr("monitor").toJava(ByteArray::class.java))
+                        else if(spec.floating){
                             val visual=ByteArray(2048*4)
                             for(i in 0 until 4096){
                                 val sample=(meter.get(i)*32768f).toInt().coerceIn(-32768,32767)
@@ -244,7 +301,8 @@ class MusicService:Service(){
         }
     }
     override fun onDestroy(){
-        alive.set(false);commands.offer(Intent("stop"));unregisterReceiver(noisy)
+        alive.set(false);commands.offer(Intent("stop"));unregisterReceiver(noisy);manager.unregisterAudioDeviceCallback(devices)
+        stopSpatialWatch?.invoke()
         session.isActive=false;session.release();stopForeground(STOP_FOREGROUND_REMOVE)
         if(now.value.error.isEmpty())now.value=Playing()
         super.onDestroy()

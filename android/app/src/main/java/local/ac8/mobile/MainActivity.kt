@@ -186,7 +186,12 @@ internal fun trackTime(frames:Long):String{val s=frames.coerceAtLeast(0)/48000;r
 }
 @Composable private fun ArrangementPanel(app:PlayerApp,now:Playing,revision:Int,select:(Long,String)->Unit){
     val s=now.data
-    if(!s.has("song"))return
+    if(!s.has("song")){
+        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(10.dp)){
+            OutputPanel(app,s,revision)
+        }
+        return
+    }
     val id=s.getLong("song")
     val editions=remember(id,revision){app.library.plans(id)}
     val interactive=editions.isNotEmpty();val free=s.optString("plan")=="free" && interactive
@@ -245,9 +250,46 @@ internal fun trackTime(frames:Long):String{val s=frames.coerceAtLeast(0)/48000;r
                 if(app.library.hasEffects()){
                     CockpitPanel(app.cockpit,s.optString("effectsError"))
                 }
+                OutputPanel(app,s,revision)
                 TextButton(onClick={command("stop")}){Text("停止播放")}
                 Spacer(Modifier.height(8.dp))
             }
+        }
+    }
+}
+@Composable private fun OutputPanel(app:PlayerApp,state:JSONObject,revision:Int){
+    val prefs=remember { app.getSharedPreferences("pcm-output",0) }
+    val manager=remember { app.getSystemService(android.media.AudioManager::class.java) }
+    var caps by remember { mutableStateOf(queryOutput(manager)) }
+    var bluetooth by remember { mutableStateOf("") }
+    var layout by remember { mutableStateOf(prefs.getString("layout","自动") ?: "自动") }
+    var precision by remember { mutableStateOf(prefs.getString("precision","自动") ?: "自动") }
+    var ambience by remember { mutableStateOf(prefs.getString("ambient","").orEmpty()) }
+    fun update(key:String,value:String){
+        prefs.edit().putString(key,value).apply()
+        if(state.has("song"))MusicService.send(app,if(key=="ambient")"ambient" else "pcm")
+    }
+    HorizontalDivider()
+    Row(verticalAlignment=Alignment.CenterVertically){
+        Text("音频输出",Modifier.weight(1f),style=MaterialTheme.typography.titleMedium)
+        TextButton(onClick={caps=queryOutput(manager);bluetooth=bluetoothReport(app);if(state.has("song"))MusicService.send(app,"route")}){Text("查询设备")}
+    }
+    Text(state.optString("outputDevice",caps.device))
+    if(bluetooth.isNotEmpty())Text(bluetooth,style=MaterialTheme.typography.bodySmall)
+    Text("设备报告的 PCM 声道："+state.optString("outputCaps",caps.reported)+"\n"+state.optString("outputSpatial",caps.virtual),
+        style=MaterialTheme.typography.bodySmall)
+    state.optString("outputPcm").takeIf { it.isNotEmpty() }?.let{Text("播放器输出："+it)}
+    if(state.optBoolean("nativeSource"))Text("当前曲目使用游戏原生多声道素材",style=MaterialTheme.typography.bodySmall)
+    ValueMenu("声道上限",layout,listOf("自动","7.1","5.1","2.0").map{it to it}){layout=it;update("layout",it)}
+    val formats=if(Build.VERSION.SDK_INT>=31)listOf("自动","Float32","PCM32","PCM24","PCM16") else listOf("自动","Float32","PCM16")
+    ValueMenu("PCM 精度偏好",precision,formats.map{it to it}){precision=it;update("precision",it)}
+    val choices=remember(revision){app.library.nativeEffects()}
+    if(choices.isNotEmpty()){
+        ValueMenu("原生环境音",ambience,listOf("" to "关闭")+choices.map{it to it}){ambience=it;update("ambient",it)}
+        if(!app.library.hasEffects()){
+            val cockpit by app.cockpit.state.collectAsState()
+            Text("音效音量")
+            Slider(value=cockpit.volume,onValueChange=app.cockpit::volume,onValueChangeFinished=app.cockpit::saveVolume,valueRange=0f..2f)
         }
     }
 }

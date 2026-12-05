@@ -66,15 +66,16 @@ class Library(context:Context) {
         return File(root,"$key.wav")
     }
     @Synchronized fun hasEffects()=group("cues").length()>0
+    @Synchronized fun nativeEffects()=group("nativeCues").keys().asSequence().sorted().toList()
     @Synchronized fun inventory():JSONObject {
         val plans=JSONObject()
         group("plans").objects().forEach { (id,p) -> plans.put(id,JSONArray(p.keys().asSequence().toList())) }
         return JSONObject().put("name",android.os.Build.MODEL).put("songs",JSONArray(songs.value.map{it.id}))
-            .put("plans",plans).put("effects",hasEffects())
+            .put("plans",plans).put("effects",hasEffects()).put("nativeAudio",true).put("nativeEffects",nativeEffects().isNotEmpty())
     }
     @Synchronized fun install(offer:JSONObject) {
         val next=JSONObject(document.toString())
-        for (group in listOf("songs","segments","rules","plans","media","cues")) {
+        for (group in listOf("songs","segments","rules","plans","media","cues")+listOf("nativeCues").filter(offer::has)) {
             val src=offer.getJSONObject(group)
             val dest=next.optJSONObject(group) ?: JSONObject().also{next.put(group,it)}
             for (key in src.keys()) {

@@ -117,7 +117,8 @@ class PhoneLink(private val context:Context,private val library:Library) {
                         json(route,"/progress",body)
                     }
                     try{
-                        val needed=listOf("media","cues").flatMap { group->
+                        val groups=listOf("media","cues")+listOf("nativeCues").filter(offer::has)
+                        val needed=groups.flatMap { group->
                             val keys=offer.getJSONObject(group);keys.keys().asSequence().map{keys.getString(it)}.toList()
                         }.distinct().filterNot{library.asset(it).isFile}
                         for((i,key) in needed.withIndex()){

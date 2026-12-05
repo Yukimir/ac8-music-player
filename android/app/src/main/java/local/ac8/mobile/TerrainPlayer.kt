@@ -49,7 +49,6 @@ private val panelColors=darkColorScheme(primary=Color(0xFFACD8EF),onPrimary=nigh
         if(target==Panel.Queue)openQueue()
         panel=target
     }
-    LaunchedEffect(loaded){if(!loaded && panel==Panel.Settings)panel=null}
     BackHandler {if(panel!=null)panel=null else onBack()}
     val activity=LocalActivity.current as ComponentActivity
     val prefs=remember(activity){activity.getSharedPreferences("terrain",0)}
@@ -70,7 +69,7 @@ private val panelColors=darkColorScheme(primary=Color(0xFFACD8EF),onPrimary=nigh
             WindowInsetsSides.Horizontal+WindowInsetsSides.Top)).imePadding()){
             Row(Modifier.fillMaxWidth().padding(horizontal=12.dp,vertical=4.dp),
                 horizontalArrangement=Arrangement.SpaceBetween,verticalAlignment=Alignment.CenterVertically){
-                TerrainButton(gear,"播放设置",loaded,selected=panel==Panel.Settings){toggle(Panel.Settings)}
+                TerrainButton(gear,"播放设置",true,selected=panel==Panel.Settings){toggle(Panel.Settings)}
                 Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(6.dp)){
                     TerrainButton(previousIcon,"上一首",state.optBoolean("previous")){transport("previous")}
                     TerrainButton(if(active)pauseIcon else playIcon,if(active)"暂停" else "播放",loaded,primary=true){

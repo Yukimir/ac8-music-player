@@ -8,20 +8,14 @@ import numpy as np
 from audio_layout import (STEREO, WAVE_MAPPER, SAMPLE_FORMATS, Guid, check_hresult, com_method, endpoint_client, guid,
                           layout_candidates, layout_name, mix_mask, pcm_format, preferred_endpoint)
 from spatial_output import SpatialStream, spatial_client
-from surround import SurroundMix
+from surround import SurroundMix, integer_pcm
 
 
 def encode_output(samples,sample_format):
     """Convert normalized Float32 to the successfully opened stream's sample format."""
     if sample_format=='Float32':return samples
     _,bits=SAMPLE_FORMATS[sample_format]
-    scale=1<<(bits-1)
-    # Float32 cannot represent INT32_MAX at positive full scale.
-    values=np.clip(np.rint(samples.astype(np.float64)*scale),-scale,scale-1)
-    if bits==16:return values.astype('<i2')
-    words=values.astype('<i4')
-    if bits==32:return words
-    return words.view(np.uint8).reshape(*samples.shape,4)[:,:,:3].copy()
+    return integer_pcm(samples,bits)
 
 
 class WaveHeader(C.Structure):

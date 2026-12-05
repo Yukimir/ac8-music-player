@@ -8,6 +8,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import secrets
 import socket
+import struct
 import subprocess
 import tempfile
 import threading
@@ -15,6 +16,7 @@ import time
 from urllib.parse import urlsplit
 
 from arrangement import normalize
+from engine import add_native_media
 from game_import import digest
 from qrcodegen import QrCode
 
@@ -60,12 +62,19 @@ class Transfer:
     def __init__(self, base, resolver):
         self.base, self.resolver = base, resolver
         self.lock = threading.RLock()
-        self.score = json.loads((base/'library/score.json').read_bytes())
-        self.songs = {s['id']: s for s in self.score['songs']}
         self.defaults = json.loads((base/'library/arrangements.json').read_bytes())
-        self.segments = {int(k):v for k,v in self.score['segments'].items()}
         self.server = None
         self.effect_version = hashlib.sha256((base/'app/import_cockpit.py').read_bytes()).hexdigest() + resolver.spec['build']
+        self.load_score(resolver.layout)
+
+    def load_score(self,layout):
+        self.score=self.resolver.score(layout)
+        effects={key:value for key,value in layout.native.items() if
+                 '_SEstem_' in value['event'] or value['event'].startswith('AKE_CLS_Han_So_Hg')}
+        add_native_media(self.score,effects)
+        self.songs = {s['id']: s for s in self.score['songs']}
+        self.segments = {int(k):v for k,v in self.score['segments'].items()}
+        self.timings=layout.timings
 
     def open(self):
         self.close()
@@ -110,6 +119,8 @@ class Transfer:
                         busy=self.job is not None)
 
     def queue(self, request):
+        layout=self.resolver.layout
+        if self.timings!=layout.timings:self.load_score(layout)
         selected = request.get('songs',[])
         if not isinstance(selected,list) or len(selected)>len(self.songs): raise ValueError('选曲无效')
         songs = {i:self.songs[i] for i in selected}
@@ -117,9 +128,12 @@ class Transfer:
         plans, parts, rules, files, refs = {}, {}, {}, {}, {}
         def resource(kind, key):
             if kind=='music':
-                stamp=self.resolver.spec['music'][key]['sha256']
+                stamp=layout.spec['music'][key]['sha256']
+            elif kind=='native':
+                stamp=layout.native[key]['sha256']
             else: stamp=self.effect_version+':'+key
-            ident=hashlib.sha256(('pcm16-v1:'+stamp).encode()).hexdigest()
+            encoding='native-float-v1:' if kind=='native' else 'pcm16-v1:'
+            ident=hashlib.sha256((encoding+stamp).encode()).hexdigest()
             files[ident]=(kind,key)
             return ident
         for i,s in songs.items():
@@ -136,7 +150,11 @@ class Transfer:
                 for lane in part['lanes']:
                     for clip in lane['clips']:
                         key=clip['src']
-                        if key not in refs: refs[key]=resource('music',key)
+                        if key not in refs:
+                            if key.startswith('native-'):
+                                if not self.inventory.get('nativeAudio'):raise ValueError('请先更新手机版以接收原生音效')
+                                refs[key]=resource('native',key.removeprefix('native-'))
+                            else:refs[key]=resource('music',key)
             plans[sid]={}
             if sid in self.defaults: plans[sid]['default']=self.defaults[sid]
             for p in raw_plans.get(sid,[]):
@@ -147,9 +165,15 @@ class Transfer:
         cues={}
         if request.get('effects'):
             cues={k:resource('cue',k) for k in self.resolver.spec['cues']}
-        if not songs and not cues: raise ValueError('请选择曲目或音效包')
+        native={}
+        if request.get('nativeEffects'):
+            if not self.inventory.get('nativeAudio'): raise ValueError('请先更新手机版以接收原生环境音')
+            native={entry['title']:resource('native',key) for key,entry in self.resolver.native.items()
+                    if entry['event'].startswith('AKE_CLS_Han_So_Hg') and entry['event'].endswith('_Base_Cmn_Snd_Play')}
+        if not songs and not cues and not native: raise ValueError('请选择曲目或音效包')
         manifest=dict(id=secrets.token_hex(12),songs={str(i):s for i,s in songs.items()},segments=parts,
                       rules=rules,plans=plans,media=refs,cues=cues)
+        if native:manifest['nativeCues']=native
         entries=request.get('playlist')
         if entries:
             if not isinstance(entries,list):raise ValueError('播放列表无效')
@@ -164,19 +188,60 @@ class Transfer:
         with self.lock:
             if not self.server or not self.device or time.monotonic()-self.last_seen>15: raise ValueError('请先连接手机')
             if self.job: raise ValueError('上一次传输仍在进行')
-            self.job=(manifest,files)
+            self.job=(manifest,files,layout)
             self.message='等待手机接收'
         return self.status()
 
-    def prepare_file(self, kind, key, scratch):
-        if kind=='music':
+    def prepare_file(self, kind, key, scratch, layout=None):
+        layout=layout or self.resolver.layout
+        if kind in ('music','native'):
             dest=scratch/'audio.wav'
-            with self.resolver.music(key,scratch) as source:
-                subprocess.run([self.base/'decoder/vgmstream-cli.exe','-i','-o',dest,source],
+            args=['-W','4'] if kind=='native' else []
+            with self.resolver.music('native-'+key if kind=='native' else key,scratch,layout) as source:
+                decoder=self.base/'decoder/vgmstream-cli.exe'
+                if kind=='native':
+                    info=json.loads(subprocess.check_output([decoder,'-m','-I',source],creationflags=subprocess.CREATE_NO_WINDOW))
+                    mask=info.get('channelLayout')
+                    if info.get('sampleRate')!=48000 or mask!={8:0x63f,12:0x2d63f}.get(info['channels']) or not mask:
+                        raise ValueError('原生音效声道布局无法识别')
+                subprocess.run([decoder,'-i',*args,'-o',dest,source],
                                check=True,capture_output=True,creationflags=subprocess.CREATE_NO_WINDOW)
+                if kind=='native':return native_wave(dest,mask)
             return dest
         with self.resolver.codec() as codec:
-            return self.resolver.cue(key,scratch,self.resolver.source,codec)
+            return self.resolver.cue(key,scratch,layout,codec)
+
+def native_wave(decoded,mask):
+    # vgmstream can write a classic IEEE-float header without channel positions.
+    # Carry the verified Wwise speaker mask into the file sent to the phone.
+    target=decoded.with_name('native.wav')
+    channels=mask.bit_count()
+    with decoded.open('rb') as src:
+        header=src.read(12)
+        if header[:4]!=b'RIFF' or header[8:]!=b'WAVE':raise ValueError('无效的原生音效 WAV')
+        valid=False
+        while chunk:=src.read(8):
+            tag,size=struct.unpack('<4sI',chunk)
+            if tag==b'fmt ':
+                fmt=src.read(size)
+                code,n,rate,_,align,bits=struct.unpack_from('<HHIIHH',fmt)
+                float_guid=bytes.fromhex('0300000000001000800000aa00389b71')
+                valid=((code==3 or (code==0xfffe and fmt[24:40]==float_guid and
+                        int.from_bytes(fmt[20:24],'little')==mask)) and (n,rate,align,bits)==(channels,48000,4*channels,32))
+            elif tag==b'data' and valid and size and size%(4*channels)==0:
+                with target.open('wb') as out:
+                    out.write(struct.pack('<4sI4s4sIHHIIHHHHI',b'RIFF',60+size,b'WAVE',b'fmt ',40,
+                                          0xfffe,channels,48000,48000*align,align,32,22,32,mask))
+                    out.write(float_guid+struct.pack('<4sI',b'data',size))
+                    remaining=size
+                    while remaining:
+                        block=src.read(min(1024*1024,remaining))
+                        if not block:raise ValueError('原生音效采样不完整')
+                        out.write(block);remaining-=len(block)
+                return target
+            else:src.seek(size,1)
+            if size%2:src.seek(1,1)
+    raise ValueError('原生音效没有可识别的多声道 PCM')
 
 
 class TransferHandler(BaseHTTPRequestHandler):
@@ -214,7 +279,7 @@ class TransferHandler(BaseHTTPRequestHandler):
             if post and path=='/pair':
                 if not isinstance(body.get('songs'),list) or not isinstance(body.get('plans',{}),dict):return self.reply({},400)
                 t.device=dict(id=dev,name=str(body.get('name','Android'))[:70])
-                t.inventory={k:body.get(k) for k in ('songs','plans','effects')}
+                t.inventory={k:body.get(k) for k in ('songs','plans','effects','nativeAudio','nativeEffects')}
                 t.last_seen=time.monotonic()
                 if not t.job:t.message='手机已连接'
                 return self.reply({'ac8':1})
@@ -234,7 +299,7 @@ class TransferHandler(BaseHTTPRequestHandler):
             t.downloads+=1
         try:
             with tempfile.TemporaryDirectory(prefix='ac8-mobile-') as tmp:
-                file=t.prepare_file(*source,Path(tmp))
+                file=t.prepare_file(*source,Path(tmp),job[2])
                 with file.open('rb') as f:
                     self.send_response(200);self.send_header('Content-Type','audio/wav')
                     self.send_header('Content-Length',str(file.stat().st_size))

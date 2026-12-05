@@ -16,6 +16,22 @@ MANUAL_FADE_FRAMES = round(.3 * RATE)
 DEFAULT_RULE = dict(sync=7, cue=0, post=1, pre=1, out=[0,0,4], inc=[0,0,4], entry=0, dcue=0)
 
 
+def add_native_media(score,entries):
+    # Keep stable UI IDs outside the 32-bit Wwise object ID range.
+    for key,entry in sorted(entries.items(),key=lambda pair:(not pair[1]['event'],pair[1]['title'],pair[0])):
+        media_id=int(key.removeprefix('pak-'))
+        sid=(2 if key.startswith('pak-') else 1)*2**32+media_id
+        name=str(sid)
+        frames=entry['samples']
+        lane=dict(key=name+'.0',id=sid,variant=None,on=True,db=0,
+                  clips=[dict(src='native-'+key,at=0,end=frames,offset=0,env=[])])
+        score['segments'][name]=dict(id=sid,anc=[sid],length=frames,entry=0,exit=frames,marks=[],
+                                     bar=0,beat=0,grid=0,gridOffset=0,tempo=0,lanes=[lane])
+        score['songs'].append(dict(id=sid,title=entry['title'],event=entry['event'] or key,
+                                   originalLabel=entry['origin'],bank='原生 7.1.4',context=entry['origin'],
+                                   order=[sid],loops={name:1},next={name:None},labels={name:'全段'}))
+
+
 class Media:
     def __init__(self, root, library=None, resolver=None):
         self.root = root
@@ -139,7 +155,7 @@ class Transport:
     @audio.setter
     def audio(self,sources):
         self._audio=sources
-        self.has_native=any(raw.shape[1]==12 for raw in sources.values())
+        self.has_native=any(raw.shape[1] in (8,12) for raw in sources.values())
 
     def assets(self,song):
         ids=set(song['order'])
@@ -392,7 +408,7 @@ class Transport:
                 if ramp and a<ramp[1]:
                     g=g*lane_gain(ramp,np.arange(lo,hi)+v['origin'])
                 if isinstance(g,np.ndarray):g=g[:,None]
-                target=bed if raw.shape[1]==12 else block
+                target=bed[:,:raw.shape[1]] if raw.shape[1] in (8,12) else block
                 target[lo-pa:hi-pa]+=arr*g
         for k in ('inc','out'):
             fade=v[k]
@@ -405,7 +421,7 @@ class Transport:
         out[a-self.clock:b-self.clock]+=block
         if bed is not None:native[a-self.clock:b-self.clock]+=bed
 
-    def render(self,n,spatial=None,*,floating=False,continue_cockpit=False):
+    def render(self,n,spatial=None,*,floating=False,continue_cockpit=False,native_effect=None):
         mixed=np.zeros((n,2),np.float32);written=0
         native=np.zeros((n,12),np.float32) if self.has_native else None
         while written<n and self.playing:
@@ -445,6 +461,9 @@ class Transport:
         cockpit=mixed[:cockpit_frames]
         if self.effects is not None:
             self.effects.filter_music(cockpit,None if native is None else native[:cockpit_frames])
+        if native_effect is not None and cockpit_frames:
+            if native is None:native=np.zeros((n,12),np.float32)
+            native[:cockpit_frames,:native_effect.shape[1]]+=native_effect[:cockpit_frames]*self.se_volume
         if spatial is not None:
             spatial.begin(mixed)
             if self.effects is not None:

@@ -7,6 +7,7 @@
     constructor(storage) {
       this.storage=storage;
       this.items=[];
+      this.playable=this.items;
       this.mode='ordered';
       this.leave();
       let data;
@@ -18,21 +19,26 @@
             !Number.isInteger(item.songId) || !(item.planId===null || typeof item.planId==='string')) return false;
         ids.add(item.id);return true;
       });
+      this.playable=this.items;
       if (Object.hasOwn(modes,data.mode)) this.mode=data.mode;
     }
     save(items,mode=this.mode) {
       this.storage.setItem(storageKey,JSON.stringify({items,mode}));
       this.items=items;this.mode=mode;
+      this.refreshPlayable();
     }
-    add(songId,planId) {
+    refreshPlayable() {
+      this.playable=this.filter?this.items.filter(this.filter):this.items;
+    }
+    add(songId,planId,details={}) {
       const id='entry-'+crypto.randomUUID();
-      this.save([...this.items,{id,songId,planId}]);
+      this.save([...this.items,{...details,id,songId,planId}]);
     }
     keep(predicate) {
       const retained=this.items.filter(predicate);
       if (retained.length===this.items.length) return;
-      const position=this.items.findIndex(item=>item.id===this.current);
-      const gap=this.items.slice(0,position<0?this.gap:position).filter(predicate).length;
+      const position=this.playable.findIndex(item=>item.id===this.current);
+      const gap=this.playable.slice(0,position<0?this.gap:position).filter(predicate).length;
       this.save(retained);
       this.gap=gap;
     }
@@ -50,15 +56,15 @@
       this.current=null;this.gap=0;this.played=new Set();
     }
     start(id,fresh) {
-      if (fresh || this.items.every(item=>this.played.has(item.id))) this.played.clear();
+      if (fresh || this.playable.every(item=>this.played.has(item.id))) this.played.clear();
       this.current=id;this.played.add(id);
     }
     get active() {return this.current!==null;}
     engineMode() {
-      return this.mode==='repeatOne' && this.items.some(item=>item.id===this.current)?'repeatOne':'ordered';
+      return this.mode==='repeatOne' && this.playable.some(item=>item.id===this.current)?'repeatOne':'ordered';
     }
     next(delta,automatic=false) {
-      const items=this.items;
+      const items=this.playable;
       if (!items.length) return null;
       const current=items.findIndex(item=>item.id===this.current);
       if (this.mode==='shuffle') {

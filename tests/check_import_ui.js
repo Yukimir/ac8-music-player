@@ -42,6 +42,16 @@ async function run() {
   assert(get('readExtract').checked && get('extractNative').checked);
   get('importPath').value='unsaved';get('importCancel').onclick();await cancel;
   assert.equal(state.game,'E:/AC8');
+  state={...state,phase:'running',warning:'有 1 个音源未在此版本中匹配。'};
+  let polls=0;
+  const resume=window.prepareAudioLibrary(async op=>{
+    assert.equal(op,'importStatus');
+    return {...state,phase:++polls<2?'running':'ready'};
+  });
+  while (get('importStart').textContent!=='进入播放器' || get('importMessage').textContent!==state.warning) await tick();
+  assert(get('libraryImport').open && !get('importStart').disabled);
+  await submit();await resume;
+  assert.equal(polls,2);
   console.log('Passed direct first run, retry, cached startup, optional extraction and settings cancellation.');
 }
 run().catch(e=>{console.error(e);process.exitCode=1;});

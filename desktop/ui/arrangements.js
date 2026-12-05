@@ -20,7 +20,8 @@
     n.oninput=()=>change(n.valueAsNumber);return n;
   }
   const labelOf = part => [part.label,part.name].filter(Boolean).join(' · ');
-  const key = song => 'ac8.arrangements.v1.'+song.id;
+  const identity = song => String(song.id)+(song.edition?'.'+song.edition:'');
+  const key = song => 'ac8.arrangements.v1.'+identity(song);
   const copies = new Map(), drafts = new Map();
   let song=null, selected='', apply=null, changed=null, addToPlaylist=null, pending=false;
   const clone = value => JSON.parse(JSON.stringify(value));
@@ -68,7 +69,7 @@
     return p;
   }
   function store(s) {
-    if (copies.has(s.id)) return copies.get(s.id);
+    if (copies.has(key(s))) return copies.get(key(s));
     let data={last:'default',items:[]};
     try {
       const raw=JSON.parse(localStorage.getItem(key(s)));
@@ -82,25 +83,25 @@
         if (raw.last==='free' || data.items.some(p=>p.id===raw.last)) data.last=raw.last;
       }
     } catch {}
-    copies.set(s.id,data);return data;
+    copies.set(key(s),data);return data;
   }
   function persist(s,data) {
-    localStorage.setItem(key(s),JSON.stringify(data));copies.set(s.id,data);
+    localStorage.setItem(key(s),JSON.stringify(data));copies.set(key(s),data);
   }
   function planFor(s,id) {
     if (id==='free') return {id:'free'};
     return store(s).items.find(p=>p.id===id) || s.defaultPlan;
   }
-  function plans(s) {return s?.defaultPlan?[s.defaultPlan,...store(s).items]:[];}
+  function plans(s) {return s?.defaultPlan && s.available!==false?[s.defaultPlan,...store(s).items]:[];}
   function saved(s,preferredId) {
-    if (!s?.defaultPlan) return undefined;
+    if (!s?.defaultPlan || s.available===false) return undefined;
     return planFor(s,typeof preferredId==='string'?preferredId:store(s).last);
   }
   function startStep(part) {
     return {segment:part.id,repeat:1,lanes:part.lanes.filter(l=>l.on).map(l=>l.key),changes:[]};
   }
   function edit(plan,copy=false) {
-    if (drafts.has(song.id)) {notice('请先保存或取消当前编辑。');return;}
+    if (drafts.has(key(song))) {notice('请先保存或取消当前编辑。');return;}
     let p=plan?clone(plan):{steps:[startStep(song.sections[0])],loopFrom:null};
     if (!plan || copy) {
       p.id='custom-'+Array.from(crypto.getRandomValues(new Uint32Array(4)),x=>x.toString(16).padStart(8,'0')).join('');
@@ -110,7 +111,7 @@
     }
     delete p.source;
     delete p.stopEvents;
-    drafts.set(song.id,{plan:p,index:0});notice('');drawEditor();
+    drafts.set(key(song),{plan:p,index:0});notice('');drawEditor();
     $('arrEditor').querySelector('input').focus();
   }
   async function activate(s,p,data) {
@@ -136,14 +137,14 @@
   }
   async function save() {
     if (pending) return;
-    const s=song, draft=drafts.get(s.id), p=clone(draft.plan);
+    const s=song, draft=drafts.get(key(s)), p=clone(draft.plan);
     p.name=p.name.trim();
     if (!p.name) {notice('请填写编排名。');return;}
     try {validate(s,p);} catch(e) {notice(e.message);return;}
     const data=store(s),items=[...data.items],i=items.findIndex(item=>item.id===p.id);
     if (i===-1) items.push(p);else items[i]=p;
     if (await activate(s,p,{...data,items})) {
-      drafts.delete(s.id);
+      drafts.delete(key(s));
       if (song===s) {drawEditor();drawList();notice('已保存并选用「'+p.name+'」。');}
     }
   }
@@ -188,7 +189,7 @@
           if (pending) return;
           const data=store(s);
           if (await activate(s,s.defaultPlan,{...data,items:data.items.filter(item=>item.id!==p.id)})) {
-            if (drafts.get(s.id)?.plan.id===p.id) drafts.delete(s.id);
+            if (drafts.get(key(s))?.plan.id===p.id) drafts.delete(key(s));
             if (song===s) {drawEditor();notice('已删除「'+p.name+'」。');}
           }
         }),button('取消',drawList));
@@ -212,7 +213,7 @@
     return group;
   }
   function drawEditor() {
-    const host=$('arrEditor'), draft=drafts.get(song.id);host.replaceChildren();
+    const host=$('arrEditor'), draft=drafts.get(key(song));host.replaceChildren();
     if (!draft) return;
     const p=draft.plan,i=draft.index,step=p.steps[i],part=partFor(song,step.segment);
     function reorder(to) {
@@ -274,16 +275,16 @@
     tail.onchange=()=>{p.loopFrom=tail.value===''?null:Number(tail.value);};
     const actions=node('div',undefined,'arr-bar');
     actions.append(field('编排末尾',tail),button('保存并选用',save),button('取消',()=>{
-      drafts.delete(song.id);drawEditor();notice('');
+      drafts.delete(key(song));drawEditor();notice('');
     }));host.append(actions);
   }
   window.Arrangements={
-    validate, reload(){copies.clear();selected='';if(song){drawList();drawEditor();}},
+    identity, validate, reload(){copies.clear();selected='';if(song){drawList();drawEditor();}},
     saved, plans, connect(cb,onChange,onAdd){
       apply=cb;changed=onChange;addToPlaylist=onAdd;$('arrNew').onclick=()=>edit(null);
     },
     show(s,state) {
-      const panel=$('arrangements');panel.hidden=!s.defaultPlan;
+      const panel=$('arrangements');panel.hidden=!s.defaultPlan || s.available===false;
       if (panel.hidden) {song=null;return;}
       const changed=s!==song, id=state.arrangementId || 'default';
       if (changed || selected!==id) {

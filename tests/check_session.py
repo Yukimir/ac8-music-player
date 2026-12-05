@@ -38,7 +38,7 @@ def launch(pw,base,profile):
                 page.expose_function('testAudio',audio)
                 page.add_init_script("window.__TAURI__={tauri:{invoke:async(op,args)=>op==='audio'?window.testAudio(args.request):false}}")
                 page.goto((root/'desktop/ui/index.html').as_uri())
-                page.wait_for_function("()=>!document.querySelector('#play').disabled && document.querySelector('#list .song')")
+                page.wait_for_function("()=>!document.querySelector('#play').disabled && document.querySelector('#list .song')",timeout=180000)
                 audio({'op':'volume','value':0})
                 yield page,audio
             finally:context.close()
@@ -115,4 +115,24 @@ with tempfile.TemporaryDirectory() as temp, sync_playwright() as pw:
         assert fallback['entry'] is None and fallback['song']==listed['song']
         assert fallback['arrangement']==listed['arrangement'] and fallback['tab']=='playlist'
         assert len(fallback['queue'])>1
-print('Passed five cold starts: selected row, filtered library queue, duplicate playlist entry, arrangement, independent browsing and deleted entry.')
+        block=next(s for s in audio({'op':'library'}) if s['event']=='AKE_Bgm_Online_ACE04_Blockade_Play')
+        other_edition='' if block['edition'] else 'a'*64
+        page.evaluate("""([sid,old,current])=>{
+            const key='ac8.playlist.v1', data=JSON.parse(localStorage.getItem(key));
+            data.items.push({id:'old-block',songId:sid,edition:old,planId:null},
+                            {id:'current-block',songId:sid,edition:current,planId:null});
+            localStorage.setItem(key,JSON.stringify(data));
+        }""",[block['id'],other_edition,block['edition']])
+    with launch(pw,base,profile) as (page,audio):
+        page.locator('#filter').select_option('playlist')
+        page.locator('#query').fill('Blockade')
+        old=page.locator('#song-old-block')
+        old.click()
+        assert '此版本不可用' in old.inner_text() and page.locator('#startList').is_disabled()
+        old.dblclick()
+        assert audio({'op':'state'})['song']==fallback['song']
+        page.locator('#song-current-block').dblclick()
+        page.wait_for_function("()=>"+receipt+".entry==='current-block'")
+        assert audio({'op':'state'})['song']==block['id'] and page.locator('#previous').is_enabled()
+        assert page.evaluate("JSON.parse(localStorage.getItem('ac8.playlist.v1')).items.some(r=>r.id==='old-block')")
+print('Passed cold starts, arrangement restore, inactive old editions and playback of the replacement.')

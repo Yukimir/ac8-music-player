@@ -12,6 +12,16 @@ FLOOR = {1:-30, 2:30, 4:0, 16:-145, 32:145, 64:-15, 128:15,
 HEIGHT = {2048:0, 4096:-45, 8192:0, 16384:45, 32768:-135, 65536:180, 131072:135}
 FULL = 0x2d63f
 
+def integer_pcm(samples,bits):
+    """Pack normalized samples as little-endian PCM, including packed 24-bit."""
+    scale=1<<(bits-1)
+    # Float32 cannot represent INT32_MAX at positive full scale.
+    values=np.clip(np.rint(samples.astype(np.float64)*scale),-scale,scale-1)
+    if bits==16:return values.astype('<i2')
+    words=values.astype('<i4')
+    if bits==32:return words
+    return words.view(np.uint8).reshape(*samples.shape,4)[...,:3].copy()
+
 
 @lru_cache(maxsize=32)
 def native_matrix(mask):

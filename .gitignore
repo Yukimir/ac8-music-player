@@ -5,6 +5,7 @@ __pycache__/
 /build/
 /dist/
 /audio/
+/indexes/
 target/
 /library/wem/
 /library/cockpit/

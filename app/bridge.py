@@ -9,34 +9,20 @@ from pathlib import Path
 import numpy as np
 from device import Output
 from spectrum import MixSpectrum
-from engine import Media, Transport, RATE
+from engine import Media, Transport, RATE, add_native_media
 from cockpit import CLOUD_CLIPS, CockpitEffects
 from arrangement import normalize
 
 DOUBLE_CLICK_MS = ctypes.windll.user32.GetDoubleClickTime()
 
-def add_native_media(score,entries):
-    # Keep stable UI IDs outside the 32-bit Wwise object ID range.
-    for key,entry in sorted(entries.items(),key=lambda pair:(not pair[1]['event'],pair[1]['title'],pair[0])):
-        media_id=int(key.removeprefix('pak-'))
-        sid=(2 if key.startswith('pak-') else 1)*2**32+media_id
-        name=str(sid)
-        frames=entry['samples']
-        lane=dict(key=name+'.0',id=sid,variant=None,on=True,db=0,
-                  clips=[dict(src='native-'+key,at=0,end=frames,offset=0,env=[])])
-        score['segments'][name]=dict(id=sid,anc=[sid],length=frames,entry=0,exit=frames,marks=[],
-                                     bar=0,beat=0,grid=0,gridOffset=0,tempo=0,lanes=[lane])
-        score['songs'].append(dict(id=sid,title=entry['title'],event=entry['event'] or key,
-                                   originalLabel=entry['origin'],bank='原生 7.1.4',context=entry['origin'],
-                                   order=[sid],loops={name:1},next={name:None},labels={name:'全段'}))
-
-
 class Player:
     effect_categories = CockpitEffects.SCENES
 
     def __init__(self, base, library=None, resolver=None, initial_song=None):
-        data=json.loads((base/'library/score.json').read_text(encoding='utf8'))
+        data=resolver.score() if resolver else json.loads((base/'library/score.json').read_bytes())
         self.resolver=resolver
+        self.timings=resolver.layout.timings if resolver else {}
+        self.identities=(resolver.layout.songs or {}) if resolver else {}
         if resolver:add_native_media(data,resolver.native)
         self.catalog={s['id']:s for s in data['songs']}
         self.defaults=json.loads((base/'library/arrangements.json').read_bytes())
@@ -107,7 +93,11 @@ class Player:
                     part['bars']=max(1,(seg['exit']-seg['entry']+seg['bar']-1)//seg['bar']) if seg['bar'] else 1
                     part['lanes']=[{k:l[k] for k in ('key','id','variant','on')} for l in seg['lanes']]
                 sections.append(part)
+            key=str(s['id'])
+            identity=self.identities.get(key)
+            edition=identity if self.resolver and identity!=self.resolver.legacy_songs.get(key) else ''
             rows.append(dict(id=s['id'],title=s['title'],origin=origin,context=s.get('context',''),
+                edition=edition or '',available=not self.resolver or identity is not None,
                 original=s.get('originalLabel',''),event=s['event'],bank=s['bank'],also=s.get('relatedTitles',[]),
                 defaultPlan=self.defaults.get(str(s['id'])),sections=sections,
                 singleLoops=s['bank']=='单段配乐' and s['loops'].get(str(s['order'][0]),1)==0))
@@ -131,7 +121,25 @@ class Player:
         if request is None or request.get('id')=='default':request=default
         return normalize(request,self.catalog[sid],self.transport.segs)
 
-    def select(self,sid,play,request=None,play_mode=None,has_next_song=False):
+    def refresh_library(self):
+        timing=self.resolver.layout.timings
+        identities=self.resolver.layout.songs or {}
+        changed={int(k) for k in self.timings.keys() | timing.keys() if self.timings.get(k)!=timing.get(k)}
+        segments=self.resolver.score()['segments'] if changed else {}
+        with self.lock:
+            t=self.transport
+            for sid in changed:t.segs[sid]=segments[str(sid)]
+            edition_changed=self.identities.get(str(t.song['id']))!=identities.get(str(t.song['id']))
+            catalog_changed=self.identities!=identities
+            self.identities=identities
+            if changed or catalog_changed:self.songs=self.metadata()
+            self.timings=timing
+            reload_media=edition_changed or bool(changed.intersection(t.song['order']))
+            if reload_media or not self.ready:
+                self.select(t.song['id'],self.autoplay,None if edition_changed else t.arrangement or {'id':'free'},
+                            has_next_song=self.has_next_song,reload_media=reload_media)
+
+    def select(self,sid,play,request=None,play_mode=None,has_next_song=False,reload_media=False):
         plan=self.resolve(sid,request)
         with self.lock:
             self.generation+=1
@@ -151,6 +159,7 @@ class Player:
                 def progress(i,n):
                     if self.generation==gen:self.progress=[i,n]
                 with self.media_lock:
+                    if reload_media:self.media.load([])
                     loaded=self.media.load(ids,progress,lambda:self.generation!=gen)
                 with self.lock:
                     if loaded and self.generation==gen:
@@ -384,9 +393,7 @@ if __name__=='__main__':
                 else:
                     if importer.path is None:raise ValueError('请先设置游戏目录。')
                     if player is None:player=Player(base,importer.path,importer,request.get('initialSong'))
-                    elif revision!=importer.revision and not player.ready:
-                        t=player.transport
-                        player.select(t.song['id'],player.autoplay,t.arrangement or {'id':'free'})
+                    elif revision!=importer.revision:player.refresh_library()
                     revision=importer.revision
                     result=player.dispatch(request)
                 response={'result':result}

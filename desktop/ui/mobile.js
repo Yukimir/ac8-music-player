@@ -2,6 +2,8 @@
   const $ = id => document.getElementById(id);
   window.setupMobile = (api,catalog,playlist,listRows,refresh) => {
     const songs=catalog.filter(s=>s.bank==='互动配乐'||s.bank==='单段配乐');
+    const nativeClips=catalog.filter(s=>s.bank==='原生 7.1.4' && (s.event.includes('_SEstem_') || s.event.startsWith('AKE_CLS_Han_So_Hg')));
+    const nativeIds=new Set(nativeClips.map(s=>s.id));
     const dialog=$('mobilePanel'), selected=new Set(), choices=new Map();
     const selectedEntries=new Set();
     const fromPlaylist=()=>$('mobilePlaylist').checked;
@@ -12,7 +14,10 @@
       const count=fromPlaylist()
         ? new Set(playlistRows.filter(row=>selectedEntries.has(row.id)).map(row=>row.song.id)).size
         : selected.size;
-      $('mobileSend').disabled=sending || !status.connected || status.busy || !(count || $('mobileEffects').checked);
+      const native=$('mobileNative');
+      native.disabled=!status.connected || !status.inventory?.nativeAudio;
+      if(native.disabled)native.checked=false;
+      $('mobileSend').disabled=sending || !status.connected || status.busy || !(count || $('mobileEffects').checked || native.checked);
       $('mobileSend').textContent=count?'发送到手机（'+count+' 首）':'发送到手机';
       if(fromPlaylist()){
         const checked=visibleEntries.filter(row=>selectedEntries.has(row.id)).length;
@@ -29,7 +34,8 @@
       line.append(input,document.createTextNode(label));parent.append(line);
     }
     function drawLibrary(query,rows,existing) {
-      for (const song of songs.filter(s=>!query || s.search.includes(query))) {
+      const available=status.inventory?.nativeAudio?songs.concat(nativeClips):songs;
+      for (const song of available.filter(s=>!query || s.search.includes(query))) {
         const row=document.createElement('div');
         check(row,song.title+' · '+song.origin+(existing.has(song.id)?'　✓ 手机上已有':''),selected.has(song.id),on=>{
           if(on) selected.add(song.id);else selected.delete(song.id);
@@ -49,7 +55,7 @@
       }
     }
     function drawPlaylist(query,rows,existing) {
-      playlistRows=listRows();
+      playlistRows=listRows().filter(({song})=>song.bank!=='原生 7.1.4' || status.inventory?.nativeAudio && nativeIds.has(song.id));
       visibleEntries=playlistRows.filter(({song,detail})=>(song.search+' '+detail.toLocaleLowerCase()).includes(query));
       $('mobileBulkLabel').textContent=query?'全选搜索结果':'全选播放列表';
       for(const {id,song,plan,detail} of visibleEntries){
@@ -66,6 +72,7 @@
     function draw() {
       const query=$('mobileQuery').value.trim().toLocaleLowerCase(), rows=document.createDocumentFragment();
       const existing=new Set(status.inventory?.songs || []);
+      if(!status.inventory?.nativeAudio)for(const id of nativeIds)selected.delete(id);
       $('mobileBulk').hidden=!fromPlaylist();
       if(fromPlaylist())drawPlaylist(query,rows,existing);else drawLibrary(query,rows,existing);
       $('mobileSongs').replaceChildren(rows);
@@ -107,7 +114,7 @@
         const next=JSON.stringify(status.inventory);
         if(next!==fingerprint){fingerprint=next;draw();}
         $('phoneName').textContent=status.device ? status.device.name+(status.connected?' · 已连接':' · 等待重新连接')+
-          (status.inventory?.effects?' · 已有音效包':''):'请用手机版扫描二维码';
+          (status.inventory?.effects?' · 已有音效包':'')+(status.inventory?.nativeEffects?' · 已有原生环境音':''):'请用手机版扫描二维码';
         if(status.message!==poll.previous){message(status.message);poll.previous=status.message;}
         enable();
       } catch(e){message(String(e));} finally{pollBusy=false;}
@@ -124,7 +131,7 @@
       }
       draw();
     };
-    $('mobileQuery').oninput=draw;$('mobileEffects').onchange=enable;
+    $('mobileQuery').oninput=draw;$('mobileEffects').onchange=$('mobileNative').onchange=enable;
     $('pairStart').onclick=async()=>{
       if(starting)return;starting=true;$('pairStart').disabled=true;
       try{
@@ -139,7 +146,7 @@
     $('mobileSend').onclick=async()=>{
       sending=true;enable();
       try{
-        status=await api('mobileSend',{...transferSelection(),effects:$('mobileEffects').checked});await poll();
+        status=await api('mobileSend',{...transferSelection(),effects:$('mobileEffects').checked,nativeEffects:$('mobileNative').checked});await poll();
       }catch(e){message(String(e));}finally{sending=false;enable();}
     };
     $('backupSave').onclick=async()=>{
